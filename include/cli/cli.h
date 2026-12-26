@@ -18,14 +18,20 @@ namespace mtce
         bool enable_trace;
     };
 
-    using algo_info_t = std::variant<naive_algo_flags>;
+    struct fast_algo_flags
+    {
+        size_t threads;
+        bool enable_trace;
+    };
+
+    using algo_info_t = std::variant<naive_algo_flags, fast_algo_flags>;
 
     struct config
     {
         std::uint8_t max_cp = CHARM_POWER_MAX;
         std::unordered_map<std::string, std::int32_t> ability_weights;
 
-        [[nodiscard]] constexpr auto to_weights() const -> charm_weights
+        [[nodiscard]] auto to_weights() const -> charm_weights
         {
             charm_weights weights{};
 

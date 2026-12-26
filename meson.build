@@ -12,6 +12,7 @@ pch = [
 
 common = [
     'src/common/eval_naive.cpp',
+    'src/common/eval_fast.cpp',
 ]
 
 cli = [

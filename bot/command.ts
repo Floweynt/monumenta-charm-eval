@@ -220,7 +220,7 @@ async function doEvaluateCharms(interaction: ChatInputCommandInteraction, userDa
         result.charms.map(x => names[x]).join("\n") + "\n" +
         "```\n" +
         "Stats:\n" +
-        "```\n" + result.stats.trim() + "\n```"
+        "```ansi\n" + result.stats.trim() + "\n```"
     );
 }
 

@@ -4,7 +4,6 @@ import {spawn} from "node:child_process";
 import {file as createTmpFile} from "tmp-promise";
 import {logger} from "./log";
 import {getConfig} from "./config";
-import {stripVTControlCharacters} from "node:util";
 
 export type EvalResult = {
     success: true;
@@ -101,7 +100,7 @@ async function doTask(task: CharmEvalTask, filePath: string): Promise<EvalResult
         }
     }
 
-    const parts = spawnResult.stdout.toString("utf8").trim().split("\n\n");
+    const parts = spawnResult.stdout.toString("utf8").trim().split(/\r?\n\r?\n/);
 
     if (parts.length != 2) {
         return {
@@ -110,7 +109,7 @@ async function doTask(task: CharmEvalTask, filePath: string): Promise<EvalResult
         };
     }
 
-    const rawLines = parts[0].split("\n");
+    const rawLines = parts[0].split(/\r?\n/);
 
     if (rawLines.length < 1) {
         return {
@@ -130,7 +129,8 @@ async function doTask(task: CharmEvalTask, filePath: string): Promise<EvalResult
 
         return {
             success: true,
-            stats: stripVTControlCharacters(parts[1]),
+            // Preserve the evaluator's ANSI colors for the Discord ```ansi block.
+            stats: parts[1].replace(/\r\n/g, "\n"),
             ...result, 
         };
     } catch {

@@ -1,0 +1,17 @@
+{
+    "name": "mtce-server",
+    "version": "1.0.0",
+    "private": true,
+    "type": "module",
+    "description": "HTTP API server for the multi-threaded Zenith charm evaluator",
+    "license": "GPL-3.0-only",
+    "scripts": {
+        "start": "tsx src/server.ts",
+        "dev": "tsx watch src/server.ts"
+    },
+    "devDependencies": {
+        "@types/node": "^22.15.15",
+        "tsx": "^4.19.4",
+        "typescript": "^5.8.3"
+    }
+}

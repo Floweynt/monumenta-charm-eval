@@ -98,6 +98,10 @@ Advanced options (specifying different algorithms, etc) can be done with additio
 $ ./mtce --help
 ```
 
+### HTTP API server
+
+A small TypeScript HTTP server is available in [`server/`](server/README.md) for hosting the evaluator as an API (`/health`, `/algorithms`, `/evaluate`, `/compare`). It uses the compiled `mtce` binary.
+
 ## Future Work
 
 - [ ] Tree pruning  

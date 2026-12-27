@@ -35,9 +35,11 @@ namespace mtce
             std::println(out, "  --in, -i [file]          specify input file");
             std::println(out, "  --algo [name]            specify the charm evaluation algorithm");
             std::println(out, "  --benchmark [n]          enables benchmarking mode, specifying number of times to run for data");
-            std::println(out, "                           available options: naive");
+            std::println(out, "                           available options: fast (default), naive");
             std::println(out, "algorithm specific flags:");
-            std::println(out, "  --naive-threads [n]      [naive] specifies the number of threads to use");
+            std::println(out, "  --fast-threads [n]       [fast] specifies the number of threads to use");
+            std::println(out, "  --naive-threads [n]      legacy alias, or [naive] thread count");
+            std::println(out, "  --fast-trace             [fast] prints branch-and-bound statistics");
             std::println(out, "  --naive-trace            [naive] enables tracing of pruning & other optimizations");
         }
 
@@ -70,7 +72,7 @@ namespace mtce
             return value;
         }
 
-        constexpr auto read_cfg_int(size_t line_no, std::string_view value) -> int32_t
+        auto read_cfg_int(size_t line_no, std::string_view value) -> int32_t
         {
             int32_t res = 0;
             auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), res);
@@ -84,7 +86,7 @@ namespace mtce
         }
 
         template <typename T>
-        constexpr auto read_charm_val(size_t line_no, std::string_view data) -> T
+        auto read_charm_val(size_t line_no, std::string_view data) -> T
         {
             T res{};
             auto [ptr, ec] = std::from_chars(data.data(), data.data() + data.size(), res);
@@ -97,7 +99,7 @@ namespace mtce
             return res;
         }
 
-        constexpr auto create_charm(
+        auto create_charm(
             uint8_t charm_power, uint32_t color, std::string name, bool has_upgrade, std::span<const size_t> index_map, std::string_view values,
             size_t line_no
         ) -> charm
@@ -135,8 +137,20 @@ namespace mtce
         static constexpr std::string_view CLI_WEIGHT_PREFIX = "--weight-";
 
         cli_options args;
-        args.algo = naive_algo_flags{
+        args.algo = fast_algo_flags{
             .threads = std::thread::hardware_concurrency(),
+            .enable_trace = false,
+        };
+
+        auto set_threads = [&](size_t threads) {
+            if (std::holds_alternative<naive_algo_flags>(args.algo))
+            {
+                std::get<naive_algo_flags>(args.algo).threads = threads;
+            }
+            else
+            {
+                std::get<fast_algo_flags>(args.algo).threads = threads;
+            }
         };
 
         std::string_view prog_name = argv[0];
@@ -194,6 +208,14 @@ namespace mtce
                 {
                     args.algo = naive_algo_flags{
                         .threads = std::thread::hardware_concurrency(),
+                        .enable_trace = false,
+                    };
+                }
+                else if (algo_name == "fast")
+                {
+                    args.algo = fast_algo_flags{
+                        .threads = std::thread::hardware_concurrency(),
+                        .enable_trace = false,
                     };
                 }
                 else
@@ -201,13 +223,24 @@ namespace mtce
                     check(false, "unknown charm evaluation algorithm: {}", algo_name);
                 }
             }
-            else if (arg == "--naive-threads" && std::holds_alternative<naive_algo_flags>(args.algo))
+            else if (arg == "--naive-threads" || arg == "--fast-threads")
             {
-                std::get<naive_algo_flags>(args.algo).threads = parse_arg_typed<uint16_t>(arg, i, argc, argv);
+                set_threads(parse_arg_typed<uint16_t>(arg, i, argc, argv));
             }
-            else if (arg == "--naive-trace" && std::holds_alternative<naive_algo_flags>(args.algo))
+            else if (arg == "--naive-trace")
             {
-                std::get<naive_algo_flags>(args.algo).enable_trace = true;
+                if (std::holds_alternative<naive_algo_flags>(args.algo))
+                {
+                    std::get<naive_algo_flags>(args.algo).enable_trace = true;
+                }
+                else
+                {
+                    std::get<fast_algo_flags>(args.algo).enable_trace = true;
+                }
+            }
+            else if (arg == "--fast-trace" && std::holds_alternative<fast_algo_flags>(args.algo))
+            {
+                std::get<fast_algo_flags>(args.algo).enable_trace = true;
             }
             else
             {

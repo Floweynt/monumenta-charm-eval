@@ -3,6 +3,7 @@
 #include "cli/color.h"
 #include "common/charm.h"
 #include "common/eval.h"
+#include "common/eval_fast.h"
 #include "common/gen/charm_data.h"
 #include <algorithm>
 #include <array>
@@ -140,6 +141,11 @@ namespace
         {
             std::println(std::cout, "MTCE algorithm: " yellow("naive") " with " green("{}") " worker(s)", flags.threads);
         }
+
+        void operator()(fast_algo_flags flags)
+        {
+            std::println(std::cout, "MTCE algorithm: " yellow("fast") " with " green("{}") " worker(s)", flags.threads);
+        }
     };
 
     struct algo_invoker
@@ -174,6 +180,35 @@ namespace
             }
 
             return evaluate_naive(
+                {
+                    .charms = charms,
+                    .max_cp = config.max_cp,
+                    .weights = config.to_weights(),
+                    .threads = flags.threads,
+                },
+                trace
+            );
+        }
+
+        auto operator()(fast_algo_flags flags) -> eval_result
+        {
+            fast_tracing_config trace;
+
+            if (flags.enable_trace)
+            {
+                trace.trace_stats = [](std::uint64_t visited, std::uint64_t pruned, bool fallback) {
+                    if (fallback)
+                    {
+                        std::println(std::cout, gray("fast fallback - using exact naive algorithm for this config"));
+                    }
+                    else
+                    {
+                        std::println(std::cout, gray("fast search - visited {} node(s), pruned {} time(s)"), visited, pruned);
+                    }
+                };
+            }
+
+            return evaluate_fast(
                 {
                     .charms = charms,
                     .max_cp = config.max_cp,

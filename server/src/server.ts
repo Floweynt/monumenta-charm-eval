@@ -1,5 +1,6 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir, availableParallelism } from "node:os";
@@ -12,6 +13,9 @@ const PORT = parseEnvInt("PORT", 8787, 1, 65535);
 const DEFAULT_THREADS = parseEnvInt("MTCE_THREADS", availableParallelism(), 1, 256);
 const DEFAULT_TIMEOUT_MS = parseEnvInt("MTCE_TIMEOUT_MS", 120000, 1000, 24 * 60 * 60 * 1000);
 const MAX_BODY_BYTES = parseEnvInt("MAX_BODY_BYTES", 4 * 1024 * 1024, 1024, 64 * 1024 * 1024);
+const JOB_RETENTION_MS = parseEnvInt("JOB_RETENTION_MS", 60 * 60 * 1000, 60 * 1000, 24 * 60 * 60 * 1000);
+const MAX_JOBS = parseEnvInt("MAX_JOBS", 500, 10, 10000);
+const MAX_QUEUED_JOBS = parseEnvInt("MAX_QUEUED_JOBS", 100, 1, 10000);
 const API_KEY = process.env.MTCE_API_KEY ?? "";
 const NAIVE_ACTIVE_CHARM_LIMIT = 100;
 
@@ -80,6 +84,23 @@ interface CharmEntry {
     name: string;
     charmPower: number;
 }
+
+type JobType = "evaluate" | "compare";
+type JobStatus = "queued" | "running" | "succeeded" | "failed";
+
+interface JobRecord {
+    id: string;
+    type: JobType;
+    status: JobStatus;
+    request: EvalRequest;
+    createdAt: number;
+    startedAt?: number;
+    finishedAt?: number;
+    result?: Record<string, unknown>;
+    error?: string;
+}
+
+const jobs = new Map<string, JobRecord>();
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -235,7 +256,6 @@ async function runMtce(request: EvalRequest, algorithm: Algorithm): Promise<Mtce
             "--algo", algorithm,
             "--config-charm-power", String(request.charmPower),
         ];
-
         for (const [name, value] of Object.entries(request.weights)) {
             args.push(`--weight-${name}`, value);
         }
@@ -323,21 +343,7 @@ function resultJson(algorithm: Algorithm, request: EvalRequest, result: MtceResu
     };
 }
 
-let queueTail: Promise<void> = Promise.resolve();
-function enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = queueTail.then(task, task);
-    queueTail = run.then(() => undefined, () => undefined);
-    return run;
-}
-
-async function handleEvaluate(parsedBody: unknown): Promise<Record<string, unknown>> {
-    const request = parseRequest(parsedBody, false);
-    const result = await enqueue(() => runMtce(request, request.algorithm));
-    return resultJson(request.algorithm, request, result);
-}
-
-async function handleCompare(parsedBody: unknown): Promise<Record<string, unknown>> {
-    const request = parseRequest(parsedBody, true);
+async function executeCompare(request: EvalRequest): Promise<Record<string, unknown>> {
     const activeCharms = countActiveCharms(request);
     const results: Record<string, unknown> = {};
     let anyResult = false;
@@ -353,7 +359,7 @@ async function handleCompare(parsedBody: unknown): Promise<Record<string, unknow
             };
             continue;
         }
-        const result = await enqueue(() => runMtce(request, algorithm));
+        const result = await runMtce(request, algorithm);
         results[algorithm] = resultJson(algorithm, request, result);
         if (firstUtility === null) {
             firstUtility = result.utility;
@@ -364,7 +370,6 @@ async function handleCompare(parsedBody: unknown): Promise<Record<string, unknow
     }
 
     return {
-        ok: true,
         active_charms: activeCharms,
         results,
         match: anyResult && allEqual,
@@ -372,12 +377,113 @@ async function handleCompare(parsedBody: unknown): Promise<Record<string, unknow
     };
 }
 
+let queueTail: Promise<void> = Promise.resolve();
+function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = queueTail.then(task, task);
+    queueTail = run.then(() => undefined, () => undefined);
+    return run;
+}
+
+function cleanupJobs(): void {
+    const cutoff = Date.now() - JOB_RETENTION_MS;
+    for (const [id, job] of jobs) {
+        if ((job.status === "succeeded" || job.status === "failed") && (job.finishedAt ?? job.createdAt) < cutoff) {
+            jobs.delete(id);
+        }
+    }
+}
+
+function queuedCount(): number {
+    let count = 0;
+    for (const job of jobs.values()) {
+        if (job.status === "queued") count++;
+    }
+    return count;
+}
+
+function publicPrefix(req: http.IncomingMessage): string {
+    const raw = req.headers["x-forwarded-prefix"];
+    if (typeof raw !== "string" || !raw.startsWith("/")) return "";
+    return raw.replace(/\/+$/, "");
+}
+
+function jobStatusJson(job: JobRecord, prefix = ""): Record<string, unknown> {
+    const response: Record<string, unknown> = {
+        ok: true,
+        job_id: job.id,
+        type: job.type,
+        status: job.status,
+        created_at: new Date(job.createdAt).toISOString(),
+        status_url: `${prefix}/jobs/${job.id}`,
+    };
+    if (job.startedAt !== undefined) response.started_at = new Date(job.startedAt).toISOString();
+    if (job.finishedAt !== undefined) response.finished_at = new Date(job.finishedAt).toISOString();
+    if (job.type === "evaluate") {
+        response.algorithm = job.request.algorithm;
+    } else {
+        response.algorithms = job.request.algorithms;
+    }
+    if (job.status === "queued") {
+        let position = 0;
+        for (const other of jobs.values()) {
+            if (other.status === "queued" && other.createdAt <= job.createdAt) position++;
+        }
+        response.queue_position = position;
+    }
+    if (job.status === "succeeded") response.result_url = `${prefix}/jobs/${job.id}/result`;
+    if (job.error !== undefined) response.error = job.error;
+    return response;
+}
+
+function createJob(type: JobType, request: EvalRequest): JobRecord {
+    cleanupJobs();
+    if (queuedCount() >= MAX_QUEUED_JOBS) {
+        throw new ApiError(429, "job queue is full; try again later");
+    }
+    if (jobs.size >= MAX_JOBS) {
+        throw new ApiError(429, "job store is full; try again later");
+    }
+
+    const job: JobRecord = {
+        id: randomBytes(16).toString("hex"),
+        type,
+        status: "queued",
+        request,
+        createdAt: Date.now(),
+    };
+    jobs.set(job.id, job);
+
+    enqueue(async () => {
+        job.status = "running";
+        job.startedAt = Date.now();
+        try {
+            if (job.type === "evaluate") {
+                const result = await runMtce(request, request.algorithm);
+                job.result = resultJson(request.algorithm, request, result);
+            } else {
+                job.result = await executeCompare(request);
+            }
+            job.status = "succeeded";
+        } catch (error) {
+            job.status = "failed";
+            job.error = error instanceof Error ? error.message : "internal error";
+        } finally {
+            job.finishedAt = Date.now();
+            cleanupJobs();
+        }
+    });
+
+    return job;
+}
+
 function healthJson(): Record<string, unknown> {
+    cleanupJobs();
     return {
         ok: true,
         status: "ok",
         service: "mtce-server",
         version: VERSION,
+        api_style: "async-jobs",
         algorithms: [...ALLOWED_ALGORITHMS],
         default_algorithm: "fast",
         binary: {
@@ -387,6 +493,12 @@ function healthJson(): Record<string, unknown> {
         threads_default: DEFAULT_THREADS,
         timeout_ms_default: DEFAULT_TIMEOUT_MS,
         auth_required: API_KEY.length > 0,
+        queue: {
+            running: [...jobs.values()].filter((job) => job.status === "running").length,
+            queued: queuedCount(),
+            max_queued: MAX_QUEUED_JOBS,
+            jobs_retained: jobs.size,
+        },
     };
 }
 
@@ -395,12 +507,15 @@ function rootJson(): Record<string, unknown> {
         ok: true,
         service: "mtce-server",
         version: VERSION,
+        api_style: "async-jobs",
         endpoints: [
             { method: "GET", path: "/health" },
             { method: "GET", path: "/" },
             { method: "GET", path: "/algorithms" },
-            { method: "POST", path: "/evaluate" },
-            { method: "POST", path: "/compare" },
+            { method: "POST", path: "/jobs/evaluate" },
+            { method: "POST", path: "/jobs/compare" },
+            { method: "GET", path: "/jobs/:id" },
+            { method: "GET", path: "/jobs/:id/result" },
         ],
     };
 }
@@ -416,7 +531,12 @@ function algorithmsJson(): Record<string, unknown> {
     };
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: Record<string, unknown> | unknown[]): void {
+function sendJson(
+    res: http.ServerResponse,
+    status: number,
+    body: Record<string, unknown> | unknown[],
+    extraHeaders: Record<string, string> = {}
+): void {
     const text = JSON.stringify(body);
     res.writeHead(status, {
         "content-type": "application/json; charset=utf-8",
@@ -424,6 +544,7 @@ function sendJson(res: http.ServerResponse, status: number, body: Record<string,
         "access-control-allow-origin": "*",
         "access-control-allow-headers": "content-type, authorization",
         "access-control-allow-methods": "GET, POST, OPTIONS",
+        ...extraHeaders,
     });
     res.end(text);
 }
@@ -432,18 +553,33 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
     return await new Promise<string>((resolvePromise, rejectPromise) => {
         const chunks: Buffer[] = [];
         let size = 0;
+        let rejected = false;
         req.on("data", (chunk: Buffer) => {
+            if (rejected) return;
             size += chunk.length;
             if (size > MAX_BODY_BYTES) {
+                rejected = true;
                 rejectPromise(new ApiError(413, `request body exceeds ${MAX_BODY_BYTES} bytes`));
-                req.destroy();
                 return;
             }
             chunks.push(chunk);
         });
-        req.on("end", () => resolvePromise(Buffer.concat(chunks).toString("utf8")));
-        req.on("error", (error) => rejectPromise(error));
+        req.on("end", () => {
+            if (!rejected) resolvePromise(Buffer.concat(chunks).toString("utf8"));
+        });
+        req.on("error", (error) => {
+            if (!rejected) rejectPromise(error);
+        });
     });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+    const rawBody = await readBody(req);
+    try {
+        return JSON.parse(rawBody);
+    } catch {
+        throw new ApiError(400, "request body is not valid JSON");
+    }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -451,6 +587,7 @@ const server = http.createServer(async (req, res) => {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname;
+    const prefix = publicPrefix(req);
     let status = 500;
 
     try {
@@ -484,32 +621,61 @@ const server = http.createServer(async (req, res) => {
             sendJson(res, status, algorithmsJson());
             return;
         }
-        if (path === "/evaluate") {
-            if (method !== "POST") throw new ApiError(405, "/evaluate requires POST");
-            const rawBody = await readBody(req);
-            let body: unknown;
-            try {
-                body = JSON.parse(rawBody);
-            } catch {
-                throw new ApiError(400, "request body is not valid JSON");
-            }
-            const result = await handleEvaluate(body);
-            status = 200;
-            sendJson(res, status, result);
+
+        if (path === "/evaluate" || path === "/compare") {
+            throw new ApiError(
+                410,
+                "synchronous evaluation endpoints are disabled; create a job with POST /jobs/evaluate or POST /jobs/compare and poll GET /jobs/:id"
+            );
+        }
+
+        if (path === "/jobs/evaluate" || path === "/jobs/compare") {
+            if (method !== "POST") throw new ApiError(405, `${path} requires POST`);
+            const compareMode = path === "/jobs/compare";
+            const body = await readJsonBody(req);
+            const request = parseRequest(body, compareMode);
+            const job = createJob(compareMode ? "compare" : "evaluate", request);
+            status = 202;
+            sendJson(res, status, jobStatusJson(job, prefix), {
+                location: `${prefix}/jobs/${job.id}`,
+                "retry-after": "1",
+            });
             return;
         }
-        if (path === "/compare") {
-            if (method !== "POST") throw new ApiError(405, "/compare requires POST");
-            const rawBody = await readBody(req);
-            let body: unknown;
-            try {
-                body = JSON.parse(rawBody);
-            } catch {
-                throw new ApiError(400, "request body is not valid JSON");
+
+        const jobMatch = /^\/jobs\/([0-9a-f]+)(\/result)?$/.exec(path);
+        if (jobMatch) {
+            if (method !== "GET") throw new ApiError(405, "job lookup requires GET");
+            cleanupJobs();
+            const job = jobs.get(jobMatch[1]);
+            if (!job) throw new ApiError(404, "job not found");
+            if (jobMatch[2] === undefined) {
+                status = 200;
+                sendJson(res, status, jobStatusJson(job, prefix));
+                return;
             }
-            const result = await handleCompare(body);
+            if (job.status === "queued" || job.status === "running") {
+                status = 202;
+                sendJson(res, status, jobStatusJson(job, prefix), { "retry-after": "1" });
+                return;
+            }
+            if (job.status === "failed") {
+                status = 200;
+                sendJson(res, status, {
+                    ok: false,
+                    job_id: job.id,
+                    status: job.status,
+                    error: job.error ?? "job failed",
+                });
+                return;
+            }
             status = 200;
-            sendJson(res, status, result);
+            sendJson(res, status, {
+                ok: true,
+                job_id: job.id,
+                status: job.status,
+                result: job.result,
+            });
             return;
         }
 
@@ -529,5 +695,6 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
     console.log(`mtce-server v${VERSION} listening on http://${HOST}:${PORT}`);
     console.log(`evaluator binary: ${MTCE_BIN}${existsSync(MTCE_BIN) ? "" : " (NOT FOUND - build mtce first or set MTCE_BIN)"}`);
+    console.log("API style: async jobs (POST /jobs/evaluate | /jobs/compare, poll GET /jobs/:id)");
     if (API_KEY.length > 0) console.log("API key auth enabled for all endpoints except /health");
 });
